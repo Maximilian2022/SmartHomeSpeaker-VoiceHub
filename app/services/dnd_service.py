@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,14 @@ from app.core.logger import get_logger
 log = get_logger("DND")
 DND_QUEUE_FILE = DATA_DIR / "dnd_queue.json"
 
+_DYNAMIC_CAST_GROUP_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:(\d+)$")
+
+
+def _is_dynamic_cast_group_addr(token: str) -> bool:
+    m = _DYNAMIC_CAST_GROUP_RE.match(str(token or "").strip())
+    return bool(m and int(m.group(1)) != 8009)
+
+
 def _normalize_target_key(targets: Any) -> Tuple[str, ...]:
     if targets is None:
         return ("__default__",)
@@ -21,7 +30,9 @@ def _normalize_target_key(targets: Any) -> Tuple[str, ...]:
         parts = [str(t).strip().lower() for t in targets if str(t).strip()]
     else:
         parts = [str(targets).strip().lower()]
-    return tuple(sorted(parts)) if parts else ("__default__",)
+    if not parts or parts == ["default"]:
+        return ("__default__",)
+    return tuple(sorted(parts))
 
 
 class DndService:
@@ -312,7 +323,118 @@ class DndService:
         filtered = {k: v for k, v in kwargs.items() if has_var_kw or k in sig.parameters}
         return await self._speaker_executor(**filtered)
 
-    async def _flush_items(self, items: List[Dict[str, Any]], release_reason: str = "おやすみ・会議モードが終了しました") -> int:
+    def _resolve_logical_group(self, targets: Any) -> Tuple[Tuple[str, ...], Any]:
+        """
+        DND キュー項目の targets を論理的な送信先キーへ正規化し、
+        同一 Cast グループの失効 IP:port 揺れや default / defaultDeviceId の不一致を統合する。
+        戻り値: (group_key, resolved_target_for_playback)
+        """
+        raw_key = _normalize_target_key(targets)
+        raw_def = settings_manager.get_default_device_id()
+        default_id = raw_def.strip() if isinstance(raw_def, str) else ""
+
+        from app.services.devices_service import device_manager
+        try:
+            current_devs = device_manager.get_current_devices_sync()
+        except Exception:
+            current_devs = []
+        if not isinstance(current_devs, list):
+            current_devs = []
+        cast_groups = [
+            d for d in current_devs
+            if isinstance(d, dict) and d.get("type") == "google" and d.get("isGroup")
+        ]
+
+        def _canonicalize_token(tok: str, _from_default: bool = False) -> Tuple[str, Optional[str]]:
+            if tok in ("__default__", "default"):
+                if default_id and not _from_default:
+                    def_lower = default_id.lower()
+                    if def_lower not in ("__default__", "default"):
+                        lk, pref = _canonicalize_token(def_lower, _from_default=True)
+                        # default のままなら None を優先（元のテスト互換）
+                        return lk, pref
+                return "__default__", None
+
+            try:
+                dev = device_manager.find_device(tok)
+            except Exception:
+                dev = None
+
+            if isinstance(dev, dict) and dev.get("model") != "Custom IP":
+                if dev.get("isGroup"):
+                    gkey = f"group:{str(dev.get('id') or dev.get('name') or tok).strip().lower()}"
+                    gpref = dev.get("name") or dev.get("ip")
+                    return gkey, (str(gpref) if gpref else None)
+                dkey = f"{str(dev.get('type') or 'dev').lower()}:{str(dev.get('id') or dev.get('ip') or tok).strip().lower()}"
+                dpref = dev.get("ip") or dev.get("name") or tok
+                return dkey, (str(dpref) if dpref else None)
+
+            if _is_dynamic_cast_group_addr(tok):
+                if len(cast_groups) == 1:
+                    cg = cast_groups[0]
+                    gkey = f"group:{str(cg.get('id') or cg.get('name') or tok).strip().lower()}"
+                    gpref = cg.get("name") or cg.get("ip")
+                    return gkey, (str(gpref) if gpref else None)
+                elif len(cast_groups) == 0:
+                    pref = default_id if (default_id and _is_dynamic_cast_group_addr(default_id)) else None
+                    return "google_cast_group_dynamic", pref
+                return tok, tok
+
+            return tok, None
+
+        logical_keys: List[str] = []
+        preferred_list: List[str] = []
+        all_resolved = True
+
+        for tok in raw_key:
+            lk, pref = _canonicalize_token(tok)
+            logical_keys.append(lk)
+            if pref:
+                preferred_list.append(pref)
+            else:
+                all_resolved = False
+
+        group_key = tuple(sorted(set(logical_keys)))
+        if group_key == ("__default__",):
+            return group_key, None
+
+        if preferred_list and all_resolved:
+            deduped = list(dict.fromkeys(preferred_list))
+            resolved_target: Any = deduped[0] if len(deduped) == 1 else deduped
+            return group_key, resolved_target
+
+        if preferred_list and group_key == ("google_cast_group_dynamic",):
+            return group_key, preferred_list[0]
+
+        if raw_key == ("__default__",):
+            return group_key, None
+
+        return group_key, targets
+
+    def _is_flush_blocked(self, room_tag: Optional[str] = None) -> bool:
+        """フラッシュ進行中に再び DND や対象部屋 VC が有効になった場合は True"""
+        if self.is_in_dnd():
+            return True
+        if room_tag:
+            from app.services.client_speaker_service import client_speaker_service
+            if room_tag in client_speaker_service.get_vc_muted_rooms():
+                return True
+        return False
+
+    def _requeue_unflushed(self, remaining_items: List[Dict[str, Any]]):
+        """中断時に未再生アイテムを順序を保ってキュー先頭へ書き戻す"""
+        if not remaining_items:
+            return
+        self.queue = list(remaining_items) + list(self.queue)
+        self._save_queue()
+        log.info(f"Aborted DND flush because DND/VC became active again; re-queued {len(remaining_items)} item(s).")
+
+    async def _flush_items(
+        self,
+        items: List[Dict[str, Any]],
+        release_reason: str = "おやすみ・会議モードが終了しました",
+        room_tag: Optional[str] = None,
+    ) -> int:
         if not items or not self._speaker_executor:
             return 0
 
@@ -323,22 +445,43 @@ class DndService:
         ai_enabled = dnd_conf.get("aiSummaryEnabled", True)
         threshold = int(dnd_conf.get("aiSummaryThreshold", 2))
 
-        # 宛先ごとにグループ化 (キュー投入順を保持)
-        groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+        # 論理宛先ごとにグループ化 (キュー投入順を保持)
+        groups: Dict[Tuple[str, ...], Dict[str, Any]] = {}
         for item in items:
-            k = _normalize_target_key(item.get("targets"))
-            if k not in groups:
-                groups[k] = []
-            groups[k].append(item)
+            gkey, resolved_target = self._resolve_logical_group(item.get("targets"))
+            if gkey not in groups:
+                groups[gkey] = {"target": resolved_target, "items": []}
+            elif resolved_target is not None and groups[gkey]["target"] is None:
+                groups[gkey]["target"] = resolved_target
+            groups[gkey]["items"].append(item)
 
-        for target_key, group_items in groups.items():
-            target_speaker = None if target_key == ("__default__",) else group_items[0].get("targets")
+        group_list = list(groups.values())
+        flushed_count = 0
+
+        def _collect_remaining(start_group_idx: int, start_item_idx: int = 0) -> List[Dict[str, Any]]:
+            rem: List[Dict[str, Any]] = []
+            if start_group_idx < len(group_list):
+                rem.extend(group_list[start_group_idx]["items"][start_item_idx:])
+                for next_g in group_list[start_group_idx + 1:]:
+                    rem.extend(next_g["items"])
+            return rem
+
+        for g_idx, grp in enumerate(group_list):
+            if self._is_flush_blocked(room_tag):
+                self._requeue_unflushed(_collect_remaining(g_idx))
+                return flushed_count
+
+            group_items = grp["items"]
+            target_speaker = grp["target"]
             messages = [it.get("text", "") for it in group_items if it.get("text")]
             hist_ids = [it.get("history_id") for it in group_items if it.get("history_id")]
 
             if ai_enabled and len(messages) >= threshold:
                 try:
                     summary_text = await ai_service.summarize_dnd_messages(messages)
+                    if self._is_flush_blocked(room_tag):
+                        self._requeue_unflushed(_collect_remaining(g_idx))
+                        return flushed_count
                     if summary_text:
                         announce_text = f"{release_reason}。保留されていた {len(group_items)} 件の通知をAIが要約してお知らせします。{summary_text}"
                         await self._call_speaker(
@@ -350,26 +493,31 @@ class DndService:
                             was_queued=True
                         )
                         history_manager.mark_queued_as_released(hist_ids, note=f"AI要約により保留再生完了 ({len(group_items)}件)")
+                        flushed_count += len(group_items)
                         await asyncio.sleep(0.5)
                         continue
                 except Exception as e:
-                    log.warning(f"AI summarization failed for target {target_key}, falling back to sequential play: {e}")
+                    log.warning(f"AI summarization failed for target {target_speaker}, falling back to sequential play: {e}")
 
-            for it in group_items:
+            for i_idx, it in enumerate(group_items):
+                if self._is_flush_blocked(room_tag):
+                    self._requeue_unflushed(_collect_remaining(g_idx, i_idx))
+                    return flushed_count
                 t = it.get("text", "")
                 if t:
                     await self._call_speaker(
                         text=t,
-                        targets=it.get("targets"),
+                        targets=target_speaker if target_speaker is not None else it.get("targets"),
                         urgent=True,
                         source="dnd_queue",
                         source_label="DND保留再生",
                         was_queued=True,
                         existing_history_id=it.get("history_id")
                     )
-                    await asyncio.sleep(0.5)
+                flushed_count += 1
+                await asyncio.sleep(0.5)
 
-        return len(items)
+        return flushed_count
 
     async def check_and_flush_queue(self) -> int:
         async with self._flush_lock:
@@ -427,7 +575,8 @@ class DndService:
             self._save_queue()
             return await self._flush_items(
                 ready_items,
-                release_reason=f"部屋「{room_tag}」の通話・会議が終了しました"
+                release_reason=f"部屋「{room_tag}」の通話・会議が終了しました",
+                room_tag=room_tag,
             )
 
     # エイリアス

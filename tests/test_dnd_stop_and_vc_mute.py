@@ -306,3 +306,204 @@ class TestRoomTagsAndVcMute(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(watcher._is_vc_mic_app("lghub_agent.exe", True, {"lghub_agent.exe", "discord.exe"}))
             self.assertFalse(watcher._is_vc_mic_app("Zoom.exe", True, {"discord.exe"}))
             self.assertTrue(watcher._is_vc_mic_app("Zoom.exe", True, {"zoom.exe"}))
+
+
+class TestDndFlushConsolidationAndInterrupt(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._orig_dnd = dict(settings_manager.get().get("dnd", {}))
+        self._orig_default = settings_manager.get().get("defaultDeviceId")
+        self._orig_queue = list(dnd_service.queue)
+        self._orig_speak_exec = dnd_service._speaker_executor
+        from app.services.devices_service import device_manager
+        with device_manager._lock:
+            self._orig_devices = dict(device_manager.devices)
+            device_manager.devices.clear()
+
+        dnd_service.queue = []
+        settings_manager.settings["dnd"] = {
+            **self._orig_dnd,
+            "enabled": True,
+            "manualUntil": None,
+            "calendarEnabled": False,
+            "scheduleEnabled": False,
+            "aiSummaryEnabled": True,
+            "aiSummaryThreshold": 2,
+        }
+
+    async def asyncTearDown(self):
+        settings_manager.settings["dnd"] = self._orig_dnd
+        settings_manager.settings["defaultDeviceId"] = self._orig_default
+        settings_manager._save(settings_manager.settings)
+        dnd_service.queue = self._orig_queue
+        dnd_service._save_queue()
+        dnd_service._speaker_executor = self._orig_speak_exec
+        from app.services.devices_service import device_manager
+        with device_manager._lock:
+            device_manager.devices.clear()
+            device_manager.devices.update(self._orig_devices)
+
+    async def test_dnd_flush_merges_stale_cast_group_ips_and_default(self):
+        """同一Castグループの失効IP:port・default・Noneが1グループに統合され要約が1回だけ鳴ること"""
+        from app.services.devices_service import device_manager
+
+        settings_manager.settings["defaultDeviceId"] = "192.168.11.92:32156"
+
+        # (A) Cast グループが Zeroconf に 0 個（全失効状態）のケース
+        dnd_service.clear_queue()
+        dnd_service.add_to_queue({"text": "通知1", "targets": "192.168.11.176:32156"})
+        dnd_service.add_to_queue({"text": "通知2", "targets": "192.168.11.176:32156"})
+        dnd_service.add_to_queue({"text": "通知3", "targets": ["192.168.11.85:32094"]})
+        dnd_service.add_to_queue({"text": "通知4", "targets": ["192.168.11.85:32094"]})
+        dnd_service.add_to_queue({"text": "通知5", "targets": ["default"]})
+        dnd_service.add_to_queue({"text": "通知6", "targets": None})
+
+        spoken_calls = []
+
+        async def mock_speaker(text: str, targets=None, **kwargs):
+            spoken_calls.append({"text": text, "targets": targets})
+
+        dnd_service.set_speaker_executor(mock_speaker)
+
+        with patch("app.services.ai_service.ai_service.summarize_dnd_messages", new_callable=AsyncMock) as mock_ai:
+            mock_ai.return_value = "6件の統合要約です。"
+            flushed = await dnd_service.check_and_flush_queue()
+            self.assertEqual(flushed, 6)
+            mock_ai.assert_awaited_once_with(["通知1", "通知2", "通知3", "通知4", "通知5", "通知6"])
+            self.assertEqual(len(spoken_calls), 1)
+            self.assertEqual(spoken_calls[0]["targets"], "192.168.11.92:32156")
+
+        # (B) Cast グループが Zeroconf に 1 個 (ALL, 192.168.11.200:32156) 存在するケース
+        with device_manager._lock:
+            device_manager.devices["group_ALL"] = {
+                "id": "group_ALL",
+                "name": "ALL",
+                "ip": "192.168.11.200:32156",
+                "host": "192.168.11.200",
+                "port": 32156,
+                "model": "Google Cast Group",
+                "isGroup": True,
+                "type": "google",
+                "candidateEndpoints": [
+                    {"host": "192.168.11.200", "port": 32156, "ip": "192.168.11.200:32156"},
+                    {"host": "192.168.11.92", "port": 32156, "ip": "192.168.11.92:32156"},
+                ],
+            }
+
+        spoken_calls.clear()
+        dnd_service.clear_queue()
+        dnd_service.add_to_queue({"text": "通知A", "targets": "192.168.11.176:32156"})
+        dnd_service.add_to_queue({"text": "通知B", "targets": ["192.168.11.85:32094"]})
+        dnd_service.add_to_queue({"text": "通知C", "targets": ["default"]})
+        dnd_service.add_to_queue({"text": "通知D", "targets": None})
+        dnd_service.add_to_queue({"text": "通知E", "targets": "ALL"})
+
+        with patch("app.services.ai_service.ai_service.summarize_dnd_messages", new_callable=AsyncMock) as mock_ai:
+            mock_ai.return_value = "5件の統合要約です。"
+            flushed = await dnd_service.check_and_flush_queue()
+            self.assertEqual(flushed, 5)
+            mock_ai.assert_awaited_once_with(["通知A", "通知B", "通知C", "通知D", "通知E"])
+            self.assertEqual(len(spoken_calls), 1)
+            self.assertEqual(spoken_calls[0]["targets"], "ALL")
+
+    async def test_dnd_flush_preserves_distinct_cast_groups(self):
+        """異なる2つのCastグループに属する過去エンドポイント宛ては別グループのまま維持されること"""
+        from app.services.devices_service import device_manager
+
+        with device_manager._lock:
+            device_manager.devices["group_1F"] = {
+                "id": "group_1F",
+                "name": "1Fグループ",
+                "ip": "192.168.11.10:32100",
+                "host": "192.168.11.10",
+                "port": 32100,
+                "model": "Google Cast Group",
+                "isGroup": True,
+                "type": "google",
+                "candidateEndpoints": [
+                    {"host": "192.168.11.10", "port": 32100, "ip": "192.168.11.10:32100"},
+                    {"host": "192.168.11.11", "port": 32100, "ip": "192.168.11.11:32100"},
+                ],
+            }
+            device_manager.devices["group_2F"] = {
+                "id": "group_2F",
+                "name": "2Fグループ",
+                "ip": "192.168.11.20:32200",
+                "host": "192.168.11.20",
+                "port": 32200,
+                "model": "Google Cast Group",
+                "isGroup": True,
+                "type": "google",
+                "candidateEndpoints": [
+                    {"host": "192.168.11.20", "port": 32200, "ip": "192.168.11.20:32200"},
+                    {"host": "192.168.11.21", "port": 32200, "ip": "192.168.11.21:32200"},
+                ],
+            }
+
+        dnd_service.clear_queue()
+        dnd_service.add_to_queue({"text": "1F用1", "targets": "192.168.11.11:32100"})
+        dnd_service.add_to_queue({"text": "1F用2", "targets": "1Fグループ"})
+        dnd_service.add_to_queue({"text": "2F用1", "targets": "192.168.11.21:32200"})
+        dnd_service.add_to_queue({"text": "2F用2", "targets": "2Fグループ"})
+
+        spoken_calls = []
+
+        async def mock_speaker(text: str, targets=None, **kwargs):
+            spoken_calls.append({"text": text, "targets": targets})
+
+        dnd_service.set_speaker_executor(mock_speaker)
+
+        with patch("app.services.ai_service.ai_service.summarize_dnd_messages", new_callable=AsyncMock) as mock_ai:
+            mock_ai.side_effect = ["1F要約", "2F要約"]
+            flushed = await dnd_service.check_and_flush_queue()
+            self.assertEqual(flushed, 4)
+            self.assertEqual(mock_ai.await_count, 2)
+            self.assertEqual([c["targets"] for c in spoken_calls], ["1Fグループ", "2Fグループ"])
+
+    async def test_dnd_flush_aborts_and_requeues_if_dnd_reactivated_during_summary(self):
+        """AI要約の実行中にDNDが再ミュートされた場合、再生を中止しキューに全件書き戻すこと"""
+        dnd_service.clear_queue()
+        dnd_service.add_to_queue({"text": "保留1", "targets": "192.168.11.92:32156"})
+        dnd_service.add_to_queue({"text": "保留2", "targets": "192.168.11.92:32156"})
+        dnd_service.add_to_queue({"text": "保留3", "targets": "192.168.11.92:32156"})
+
+        spoken_calls = []
+
+        async def mock_speaker(text: str, targets=None, **kwargs):
+            spoken_calls.append(text)
+
+        dnd_service.set_speaker_executor(mock_speaker)
+
+        async def _reactivate_during_summary(messages):
+            settings_manager.settings["dnd"]["manualUntil"] = time.time() + 3600
+            return "要約テキスト"
+
+        with patch("app.services.ai_service.ai_service.summarize_dnd_messages", side_effect=_reactivate_during_summary):
+            flushed = await dnd_service.check_and_flush_queue()
+            self.assertEqual(flushed, 0)
+            self.assertEqual(len(spoken_calls), 0)
+            self.assertEqual([it["text"] for it in dnd_service.queue], ["保留1", "保留2", "保留3"])
+
+    def test_find_device_resolves_stale_cast_group_endpoint(self):
+        """DeviceManager.find_device が失効 Cast グループ IP:port を最新グループへ解決すること"""
+        from app.services.devices_service import device_manager
+
+        with device_manager._lock:
+            device_manager.devices["group_ALL"] = {
+                "id": "group_ALL",
+                "name": "ALL",
+                "ip": "192.168.11.200:32156",
+                "host": "192.168.11.200",
+                "port": 32156,
+                "model": "Google Cast Group",
+                "isGroup": True,
+                "type": "google",
+                "candidateEndpoints": [
+                    {"host": "192.168.11.200", "port": 32156, "ip": "192.168.11.200:32156"},
+                ],
+            }
+
+        resolved = device_manager.find_device("192.168.11.85:32094")
+        self.assertIsNotNone(resolved)
+        self.assertTrue(resolved.get("isGroup"))
+        self.assertEqual(resolved.get("name"), "ALL")
+        self.assertEqual(resolved.get("ip"), "192.168.11.200:32156")

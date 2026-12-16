@@ -1,7 +1,7 @@
 # Stage 1: go2rtc official binary
 FROM alexxit/go2rtc:latest AS go2rtc-src
 
-# Stage 2: Voice Hub Python 3.14 Runtime
+# Stage 2: Voice Hub Python 3.15 Runtime
 FROM python:3.15-slim
 
 WORKDIR /app

@@ -431,6 +431,26 @@ class DeviceManager:
             parts = norm.split(":")
             h = parts[0]
             p = int(parts[1]) if len(parts) > 1 else 8009
+
+            # Google Cast グループの動的ポート (非8009) が失効している場合、最新グループへ解決
+            if p != 8009 and google_snapshot:
+                cast_groups = [d for d in google_snapshot if d.get("isGroup")]
+                # 1. candidateEndpoints に同一 ip または host を持つグループを検索
+                for grp in cast_groups:
+                    for ep in grp.get("candidateEndpoints") or []:
+                        if ep.get("ip") == norm or ep.get("host") == h:
+                            return grp
+                # 2. 単一の Cast グループのみ存在し、既知端末IPまたは同一/24サブネットならそのグループへ解決
+                if len(cast_groups) == 1:
+                    h_prefix = ".".join(h.split(".")[:3]) + "."
+                    same_net = any(
+                        str(d.get("host") or str(d.get("ip", "")).split(":")[0]) == h
+                        or str(d.get("host") or str(d.get("ip", "")).split(":")[0]).startswith(h_prefix)
+                        for d in google_snapshot
+                    )
+                    if same_net:
+                        return cast_groups[0]
+
             return {
                 "id": norm,
                 "name": norm,
