@@ -191,11 +191,14 @@ class TestAuditFixes(unittest.TestCase):
         self.assertIn(old_token, ACTIVE_SESSIONS)
 
         # パスワード変更 API を実行
-        res = self.client.post(
-            "/api/auth/password",
-            json={"currentPassword": "old-password-1", "newPassword": "new-password-2"},
-            cookies={"auth_token": old_token}
-        )
+        self.client.cookies.set("auth_token", old_token)
+        try:
+            res = self.client.post(
+                "/api/auth/password",
+                json={"currentPassword": "old-password-1", "newPassword": "new-password-2"},
+            )
+        finally:
+            self.client.cookies.clear()
         self.assertEqual(res.status_code, 200)
         # 古いトークンは失効していること
         self.assertNotIn(old_token, ACTIVE_SESSIONS)
@@ -305,11 +308,14 @@ class TestAuditFixes(unittest.TestCase):
                 # 3. 認証済み管理者セッション (Cookie) による Tunnel アクセス: トークンが平文で返る
                 ACTIVE_SESSIONS.add("mock-session-token")
                 try:
-                    res_authed = self.client.get(
-                        "/api/status",
-                        headers=tunnel_headers,
-                        cookies={"auth_token": "mock-session-token"}
-                    )
+                    self.client.cookies.set("auth_token", "mock-session-token")
+                    try:
+                        res_authed = self.client.get(
+                            "/api/status",
+                            headers=tunnel_headers,
+                        )
+                    finally:
+                        self.client.cookies.clear()
                     self.assertEqual(res_authed.status_code, 200)
                     data_authed = res_authed.json()
                     self.assertTrue(data_authed.get("hasWebhookToken"))
@@ -356,10 +362,13 @@ class TestAuditFixes(unittest.TestCase):
                 # 2. 認証済み管理者セッション Cookie の場合: 管理者パスワードの埋め込みが許可されること
                 ACTIVE_SESSIONS.add("admin-session-ok")
                 try:
-                    res_admin = self.client.get(
-                        "/api/dnd/script/preview?format=vbs&action=toggle",
-                        cookies={"auth_token": "admin-session-ok"}
-                    )
+                    self.client.cookies.set("auth_token", "admin-session-ok")
+                    try:
+                        res_admin = self.client.get(
+                            "/api/dnd/script/preview?format=vbs&action=toggle",
+                        )
+                    finally:
+                        self.client.cookies.clear()
                     self.assertEqual(res_admin.status_code, 200)
                     admin_content = res_admin.json().get("content", "")
                     self.assertIn("super-admin-secret-999", admin_content)

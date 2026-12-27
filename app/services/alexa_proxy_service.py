@@ -175,7 +175,7 @@ class AlexaAuthProxy:
                     "refreshToken": token,
                     "amazonPage": self.amazon_page,
                     "deviceId": self.device_id,
-                    "loginDate": asyncio.get_event_loop().time()
+                    "loginDate": asyncio.get_running_loop().time()
                 }
                 CREDENTIALS_FILE.parent.mkdir(parents=True, exist_ok=True)
                 CREDENTIALS_FILE.write_text(json.dumps(cred_data, indent=2), encoding="utf-8")
@@ -190,7 +190,7 @@ class AlexaAuthProxy:
                         print(f"[AlexaProxy] on_success callback error: {ex}")
 
                 # Auto stop proxy after 5 seconds
-                asyncio.get_event_loop().call_later(5, lambda: asyncio.create_task(self.stop()))
+                asyncio.get_running_loop().call_later(5, lambda: asyncio.create_task(self.stop()))
                 return web.Response(text=SUCCESS_HTML, content_type="text/html", status=200)
             else:
                 self.last_error = "トークンの取得に失敗しました (Amazon からのレスポンスが無効です)"

@@ -79,11 +79,14 @@ class TestSessionPersistence(unittest.TestCase):
         ACTIVE_SESSIONS._load()
 
         # 再ロード後も Cookie での保護APIアクセス (PUT /api/settings) が 200 で通ること
-        settings_res = self.client.put(
-            "/api/settings",
-            json={"chime": "classic_doorbell"},
-            cookies={"auth_token": auth_cookie}
-        )
+        self.client.cookies.set("auth_token", auth_cookie)
+        try:
+            settings_res = self.client.put(
+                "/api/settings",
+                json={"chime": "classic_doorbell"},
+            )
+        finally:
+            self.client.cookies.clear()
         self.assertEqual(settings_res.status_code, 200)
 
     def test_password_change_revokes_all_sessions(self):
@@ -97,11 +100,14 @@ class TestSessionPersistence(unittest.TestCase):
         self.assertIn(auth_cookie, ACTIVE_SESSIONS)
 
         # パスワードを変更
-        change_res = self.client.post(
-            "/api/auth/password",
-            json={"currentPassword": "initial_pass_123", "newPassword": "new_pass_456"},
-            cookies={"auth_token": auth_cookie}
-        )
+        self.client.cookies.set("auth_token", auth_cookie)
+        try:
+            change_res = self.client.post(
+                "/api/auth/password",
+                json={"currentPassword": "initial_pass_123", "newPassword": "new_pass_456"},
+            )
+        finally:
+            self.client.cookies.clear()
         self.assertEqual(change_res.status_code, 200)
 
         # 旧セッションが ACTIVE_SESSIONS から失効していること

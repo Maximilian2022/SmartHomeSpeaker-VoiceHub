@@ -28,12 +28,14 @@ class TestRoomTagsAndVcMute(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(app)
         self._orig_tags = dict(settings_manager.get().get("deviceRoomTags", {}))
         self._orig_dnd = dict(settings_manager.get().get("dnd", {}))
+        self._orig_auto_vol = dict(settings_manager.get().get("autoVolume", {}))
         self._orig_disabled = list(settings_manager.get().get("disabledDevices", []))
         self._orig_queue = list(dnd_service.queue)
         self._orig_stop_exec = dnd_service._stop_executor
         self._orig_speak_exec = dnd_service._speaker_executor
 
         settings_manager.settings["deviceRoomTags"] = {}
+        settings_manager.settings["autoVolume"] = {**self._orig_auto_vol, "enabled": False}
         settings_manager.settings["disabledDevices"] = []
         dnd_service.queue = []
         client_speaker_service._clients.clear()
@@ -44,6 +46,7 @@ class TestRoomTagsAndVcMute(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         settings_manager.settings["deviceRoomTags"] = self._orig_tags
         settings_manager.settings["dnd"] = self._orig_dnd
+        settings_manager.settings["autoVolume"] = self._orig_auto_vol
         settings_manager.settings["disabledDevices"] = self._orig_disabled
         settings_manager._save(settings_manager.settings)
         dnd_service.queue = self._orig_queue

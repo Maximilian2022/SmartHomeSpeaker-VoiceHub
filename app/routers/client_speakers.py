@@ -76,7 +76,7 @@ async def client_speakers_stream(
                 "clientId": client_id,
                 "name": name,
                 "scriptHash": srv_hash,
-                "serverTime": asyncio.get_event_loop().time()
+                "serverTime": asyncio.get_running_loop().time()
             }
             yield f"event: connected\ndata: {json.dumps(welcome_data, ensure_ascii=False)}\n\n"
 

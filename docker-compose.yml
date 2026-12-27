@@ -42,7 +42,7 @@ services:
   # ※勝手な定期更新は完全無効化 (WATCHTOWER_HTTP_API_PERIODIC_POLLS=false) されており、
   #   WebUI から指示された時、または夜間自動更新がONの時のみ安全に更新を実行します。
   watchtower:
-    image: containrrr/watchtower
+    image: nickfedor/watchtower:latest
     container_name: watchtower-VoiceHub
     restart: unless-stopped
     ports:

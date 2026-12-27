@@ -58,7 +58,6 @@ class TestMDNSResolver(unittest.TestCase):
         # 解決不能なホスト名の場合、例外を出さず元のホスト名に安全にフォールバックすること
         resolver = MDNSResolver(ttl=5.0)
         mock_instance = MagicMock()
-        mock_instance.async_request = MagicMock(side_effect=asyncio.coroutine(lambda *args, **kwargs: False) if hasattr(asyncio, 'coroutine') else None)
         
         async def mock_async_request(*args, **kwargs):
             return False

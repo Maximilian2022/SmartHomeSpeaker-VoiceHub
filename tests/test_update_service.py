@@ -117,7 +117,11 @@ class TestUpdateService(unittest.TestCase):
         session_token = generate_session_token("super-sys-admin")
         mock_wt_resp = MagicMock(status_code=200, text="OK")
         with patch("httpx.AsyncClient.post", return_value=mock_wt_resp):
-            res_auth = self.client.post("/api/system/update", cookies={"auth_token": session_token})
+            self.client.cookies.set("auth_token", session_token)
+            try:
+                res_auth = self.client.post("/api/system/update")
+            finally:
+                self.client.cookies.clear()
             self.assertEqual(res_auth.status_code, 200)
             self.assertTrue(res_auth.json().get("success"))
 
