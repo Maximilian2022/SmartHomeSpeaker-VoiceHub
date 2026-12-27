@@ -3,6 +3,37 @@
 すべての重要な変更はこのファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に基づいています。
 
+## [1.1.0] - 2026-12-27
+
+### 追加・新機能 (Added)
+- **DND 連動の再生即時中断 ＆ デバイス部屋タグ・PC VC 参加自動ミュート機能 (`app/services/speech_service.py`, `app/services/dnd_service.py`, `app/services/client_speaker_service.py`, `clients/speaker/voicehub_speaker.py`, `public/`)**:
+  - DND ON（API / WebUI / MQTT / 定時 / カレンダー）および PC VC 開始時に、VoiceHub が再生中の音声を各プラットフォーム（Cast / HomePod / DLNA / ONVIF / Alexa / PC クライアント）で即時停止（`dnd.stopOnMute` デフォルト ON）。
+  - デバイス単位の部屋タグ設定および Windows PC での Discord 等 VC 参加検知（マイク無し聞き専の UDP 検知含む・`lghub_agent` 等の誤検知除外）による同一部屋スピーカーの自動ミュート・DND アクション追従（保留要約・ウィスパー・緊急貫通）に対応。
+- **雨アラーム・雨雲接近通知のリードタイム設定 (`app/services/rain_alarm_service.py`, `app/services/settings_service.py`, `public/`)**:
+  - 何分後以内の降雨予測で通知するかを 5〜60 分（デフォルト 20 分）で選択可能に。
+- **デバイス別カスタムラベル設定・個別無効化・グループエンドポイント管理 ＆ WebUI 刷新 (`app/services/devices_service.py`, `app/routers/devices.py`, `public/`)**:
+  - デバイスのカスタムラベル上書き表示、個別スピーカーの無効化（Disable）、Cast グループ集約・候補エンドポイント管理、標準端末の王冠アイコン化、緊急地震速報（EEW）の通知震度しきい値選択、Windows PC クライアントのタスクスケジューラ常駐化・全 OS 音量指示に対応。
+
+### 修正・堅牢化 (Fixed / Reliability)
+- **Google Cast 再生途中切れ・無関係端末リトライ誤爆・MIME Type 統一 (`app/services/cast_service.py`, `app/services/speech_service.py`, `app/routers/`)**:
+  - 同一 IP への二重送信による上書きキャンセル防止、Cast リトライ時の他端末誤再生防止、音声配信 MIME Type の `audio/mpeg` 統一。
+- **システム全体安定化（mDNS / Chromecast / TTS / スレッドリーク解消） (`app/services/cast_service.py`, `app/services/devices_service.py`, `app/services/tts/`)**:
+  - mDNS リゾルバの安定化と Chromecast 接続キャッシュ・ソケット管理の全面見直し。
+- **DND 解除時の AI 要約重複再生 ＆ フラッシュ中再ミュート無視の修正 (`app/services/dnd_service.py`, `app/services/devices_service.py`)**:
+  - 失効した Cast グループ動的 `IP:port`・`default`・`defaultDeviceId` を同一論理宛先へ統合し AI 要約の多重発話を解消。さらに要約完了直後・グループ再生前の再ミュート検知と未送信分のキュー先頭書き戻しを実装。
+- **PC クライアント `scriptHash` 比較修正 ＆ WebUI 改善 (`clients/speaker/voicehub_speaker.py`, `app/services/client_speaker_service.py`, `public/`)**:
+  - ハッシュ前方一致比較への対応、ローカル音声エンジン登録ボタン・接続確認フロー修正、カレンダー設定モーダルのスクロールおよびトグルスイッチ崩れ修正。
+
+### 基盤・メンテナンス (Infrastructure / Maintenance)
+- **Python 3.15 (`python:3.15-slim`) ベースイメージ移行 ＆ 全依存パッケージ最新化 (`Dockerfile`, `requirements.txt`)**:
+  - `fastapi>=0.169.0`, `edge-tts>=7.4.3`, `python-multipart>=0.0.37`, `pytapo>=3.4.46`, `httpx2>=2.18.2` 等へ最新化。
+- **Watchtower 後継フォーク移行 (`docker-compose.yml`)**:
+  - アーカイブ済み `containrrr/watchtower` から `nickfedor/watchtower:latest` へ移行（Docker API 1.57 対応）。
+- **Homebridge プラグイン依存更新・脆弱性アラート全解消 (`plugins/homebridge-voicehub/`)**:
+  - Homebridge v2.5.1 対応および Dependabot セキュリティアラートを全件解消。
+- **Python 3.15 / Starlette 非推奨（Deprecation）コードの一括改修 (`app/`, `tests/`)**:
+  - `asyncio.get_event_loop()` の `get_running_loop()` 置換、テスト用 `TestClient` の `cookies=` 非推奨解消、深夜帯自動音量依存テストの分離（全 128 テスト 0 warnings 達成）。
+
 ## [1.0.14] - 2026-10-28
 
 ### 追加・新機能 (Added)
